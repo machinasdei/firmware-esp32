@@ -52,6 +52,8 @@ static bool s_connection_given_up = false;
 // Link supervisor timings
 #define NETWORK_TRY_SECS 90       // without an address, try the next network
 #define PORTAL_GRACE_SECS 20      // after every network has had a turn
+#define FIRST_SCAN_SECS 8         // then look for which saved network is here
+#define NONE_SEEN_PORTAL_SECS 45  // hotspot sooner if none of them is
 #define SERVER_SILENCE_SECS 600   // nothing from the server, reboot
 
 static int s_network_slot = 0;
@@ -439,28 +441,59 @@ void wifi_portal_open(void) {
   }
 }
 
-static void use_next_network(void) {
-  wifi_config_t config = {0};
-  for (int step = 1; step <= NVS_WIFI_SLOTS; step++) {
+static bool load_network(int slot, wifi_config_t* config) {
+  memset(config, 0, sizeof(*config));
+  return nvs_get_network(slot, (char*)config->sta.ssid,
+                         sizeof(config->sta.ssid), (char*)config->sta.password,
+                         sizeof(config->sta.password));
+}
+
+static bool network_visible(const wifi_config_t* config) {
+  uint8_t ssid[33] = {0};
+  memcpy(ssid, config->sta.ssid, sizeof(config->sta.ssid));
+  wifi_scan_config_t scan = {.ssid = ssid, .show_hidden = true};
+  if (esp_wifi_scan_start(&scan, true) != ESP_OK) return false;
+  uint16_t found = 0;
+  esp_wifi_scan_get_ap_num(&found);
+  esp_wifi_clear_ap_list();
+  return found > 0;
+}
+
+// Connect to a saved network that is in range, preferring one we are not
+// already failing on. With none in range, take the next one anyway.
+// Returns whether any saved network was seen.
+static bool pick_network(void) {
+  wifi_config_t config;
+  int chosen = -1;
+  bool seen = false;
+
+  s_switching = true;
+  esp_wifi_disconnect();
+  vTaskDelay(pdMS_TO_TICKS(500));
+
+  // Other slots first, the current one last
+  for (int step = 1; step <= NVS_WIFI_SLOTS && !seen; step++) {
     int slot = (s_network_slot + step) % NVS_WIFI_SLOTS;
-    if (!nvs_get_network(slot, (char*)config.sta.ssid, sizeof(config.sta.ssid),
-                         (char*)config.sta.password,
-                         sizeof(config.sta.password))) {
-      continue;
+    if (!load_network(slot, &config)) continue;
+    if (chosen < 0) chosen = slot;
+    if (network_visible(&config)) {
+      chosen = slot;
+      seen = true;
     }
-    s_network_slot = slot;
-    ESP_LOGW(TAG, "Trying network %d: %.32s", slot + 1, config.sta.ssid);
-    s_switching = true;
-    esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+
+  if (chosen >= 0 && load_network(chosen, &config)) {
+    s_network_slot = chosen;
+    ESP_LOGW(TAG, "Trying network %d: %.32s (%s)", chosen + 1, config.sta.ssid,
+             seen ? "in range" : "not seen");
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &config);
-    s_switching = false;
     if (err != ESP_OK) {
       ESP_LOGE(TAG, "set_config failed: %s", esp_err_to_name(err));
     }
-    esp_wifi_connect();
-    return;
   }
+  s_switching = false;
+  if (chosen >= 0) esp_wifi_connect();
+  return seen;
 }
 
 static void supervisor_task(void* arg) {
@@ -474,6 +507,7 @@ static void supervisor_task(void* arg) {
   int portal_after = networks * NETWORK_TRY_SECS + PORTAL_GRACE_SECS;
   int offline_secs = 0;
   int try_secs = 0;
+  bool none_seen = false;
   wifi_note_server_rx();
 
   while (true) {
@@ -490,10 +524,14 @@ static void supervisor_task(void* arg) {
       try_secs = 0;
     } else {
       offline_secs++;
-      if (offline_secs >= portal_after) wifi_portal_open();
-      if (++try_secs >= NETWORK_TRY_SECS && !portal_in_use()) {
+      if (offline_secs >= (none_seen ? NONE_SEEN_PORTAL_SECS : portal_after)) {
+        wifi_portal_open();
+      }
+      try_secs++;
+      if ((offline_secs == FIRST_SCAN_SECS || try_secs >= NETWORK_TRY_SECS) &&
+          !portal_in_use()) {
         try_secs = 0;
-        use_next_network();
+        none_seen = !pick_network();
       }
     }
 
