@@ -13,11 +13,13 @@
 #include "esp_partition.h"
 #include "esp_random.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_types.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
+#include "gfx.h"
 #include "lwip/dns.h"
 #include "lwip/err.h"
 #include "lwip/ip4_addr.h"
@@ -35,7 +37,7 @@
 #define WIFI_FAIL_BIT BIT1
 #define WIFI_CONNECTED_IPV6_BIT BIT2
 
-// Maximum number of reconnection attempts before giving up
+// Value used to mark that there is nothing to reconnect to
 #define MAX_RECONNECT_ATTEMPTS 10
 
 // Static variables
@@ -46,6 +48,25 @@ static void (*s_config_callback)(void) = NULL;
 // Reconnection counter
 static int s_reconnect_attempts = 0;
 static bool s_connection_given_up = false;
+
+// Link supervisor timings
+#define NETWORK_TRY_SECS 90       // without an address, try the next network
+#define PORTAL_GRACE_SECS 20      // after every network has had a turn
+#define SERVER_SILENCE_SECS 600   // nothing from the server, reboot
+
+static int s_network_slot = 0;
+static volatile bool s_switching = false;
+static volatile bool s_portal_open = false;
+static bool s_portal_forced = false;  // opened with the boot button
+#define FORCED_PORTAL_SECS 300
+static volatile int64_t s_last_server_rx = 0;
+
+// True while someone is on the setup hotspot; leave the radio alone then.
+static bool portal_in_use(void) {
+  wifi_sta_list_t list;
+  return s_portal_open && esp_wifi_ap_get_sta_list(&list) == ESP_OK &&
+         list.num > 0;
+}
 
 // Counter for tracking consecutive WiFi disconnections
 static int s_wifi_disconnect_counter = 0;
@@ -109,11 +130,8 @@ int wifi_initialize(const char* ssid, const char* password) {
   nvs_get_ssid(saved_ssid, sizeof(saved_ssid));
   bool has_credentials = (strlen(saved_ssid) > 0);
 
-  if (nvs_get_ap_mode()) {
-    ap_configure();
-  } else {
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-  }
+  // The setup hotspot is opened by the supervisor only when offline
+  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
   // Configure STA with credentials if available
   if (has_credentials) {
@@ -315,18 +333,8 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
                              WIFI_CONNECTED_BIT | WIFI_CONNECTED_IPV6_BIT);
         xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
 
-        // Check if we've reached the maximum number of reconnection attempts
-        if (nvs_get_ap_mode() &&
-            s_reconnect_attempts >= MAX_RECONNECT_ATTEMPTS &&
-            !s_connection_given_up) {
-          ESP_LOGW(TAG, "Maximum reconnection attempts (%d) reached, giving up",
-                   MAX_RECONNECT_ATTEMPTS);
-          s_connection_given_up = true;
-          // We'll continue in AP mode only at this point
-        } else if (!s_connection_given_up) {
-          // Only try to reconnect if we haven't given up yet
-          ESP_LOGI(TAG,
-                   "WiFi disconnected, trying to reconnect... (attempt %d)",
+        if (!s_switching && !s_connection_given_up && !portal_in_use()) {
+          ESP_LOGI(TAG, "WiFi disconnected, reconnecting (attempt %d)",
                    s_reconnect_attempts);
           esp_wifi_connect();
         }
@@ -391,6 +399,8 @@ void wifi_health_check(void) {
     return;
   }
 
+  if (portal_in_use()) return;
+
   // WiFi is not connected, increment counter
   s_wifi_disconnect_counter++;
   ESP_LOGW(TAG, "WiFi Health check. Disconnect count: %d",
@@ -414,4 +424,100 @@ void wifi_apply_power_save(void) {
   int power_save_mode = nvs_get_wifi_power_save();
   ESP_LOGI(TAG, "Setting WiFi Power Save Mode to %d...", power_save_mode);
   esp_wifi_set_ps((wifi_ps_type_t)power_save_mode);
+}
+
+void wifi_note_server_rx(void) { s_last_server_rx = esp_timer_get_time(); }
+
+void wifi_portal_open(void) {
+  if (s_portal_open || !nvs_get_ap_mode()) return;
+  ESP_LOGW(TAG, "Opening setup hotspot");
+  ap_configure();
+  if (ap_start() != ESP_OK) return;
+  s_portal_open = true;
+  if (gfx_display_asset("config")) {
+    ESP_LOGE(TAG, "Failed to display config screen");
+  }
+}
+
+static void use_next_network(void) {
+  wifi_config_t config = {0};
+  for (int step = 1; step <= NVS_WIFI_SLOTS; step++) {
+    int slot = (s_network_slot + step) % NVS_WIFI_SLOTS;
+    if (!nvs_get_network(slot, (char*)config.sta.ssid, sizeof(config.sta.ssid),
+                         (char*)config.sta.password,
+                         sizeof(config.sta.password))) {
+      continue;
+    }
+    s_network_slot = slot;
+    ESP_LOGW(TAG, "Trying network %d: %.32s", slot + 1, config.sta.ssid);
+    s_switching = true;
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &config);
+    s_switching = false;
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "set_config failed: %s", esp_err_to_name(err));
+    }
+    esp_wifi_connect();
+    return;
+  }
+}
+
+static void supervisor_task(void* arg) {
+  int networks = 0;
+  char ssid[32], password[64];
+  for (int i = 0; i < NVS_WIFI_SLOTS; i++) {
+    if (nvs_get_network(i, ssid, sizeof(ssid), password, sizeof(password))) {
+      networks++;
+    }
+  }
+  int portal_after = networks * NETWORK_TRY_SECS + PORTAL_GRACE_SECS;
+  int offline_secs = 0;
+  int try_secs = 0;
+  wifi_note_server_rx();
+
+  while (true) {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    bool connected = wifi_is_connected();
+
+    if (connected) {
+      // Reboot to close the hotspot cleanly once a network works again
+      if (s_portal_open && !s_portal_forced && !portal_in_use()) {
+        ESP_LOGI(TAG, "Back online, rebooting to close the hotspot");
+        esp_restart();
+      }
+      offline_secs = 0;
+      try_secs = 0;
+    } else {
+      offline_secs++;
+      if (offline_secs >= portal_after) wifi_portal_open();
+      if (++try_secs >= NETWORK_TRY_SECS && !portal_in_use()) {
+        try_secs = 0;
+        use_next_network();
+      }
+    }
+
+    // A hotspot opened by hand closes after a few minutes
+    if (s_portal_forced && !portal_in_use() &&
+        esp_timer_get_time() / 1000000 >= FORCED_PORTAL_SECS) {
+      esp_restart();
+    }
+
+    int64_t silent =
+        (esp_timer_get_time() - s_last_server_rx) / 1000000;
+    if (silent >= SERVER_SILENCE_SECS && !portal_in_use()) {
+      ESP_LOGE(TAG, "Nothing from the server for %d s, rebooting",
+               (int)silent);
+      esp_restart();
+    }
+  }
+}
+
+void wifi_start_supervisor(void) {
+  xTaskCreate(supervisor_task, "wifi_supervisor", 6144, NULL, 4, NULL);
+}
+
+void wifi_portal_force(void) {
+  s_portal_forced = true;
+  wifi_portal_open();
 }

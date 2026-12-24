@@ -162,6 +162,7 @@ static void websocket_event_handler(void* handler_args, esp_event_base_t base,
       xEventGroupClearBits(s_ws_event_group, WS_CONNECTED_BIT);
       break;
     case WEBSOCKET_EVENT_DATA:
+      if (data->op_code <= 2) wifi_note_server_rx();  // not ping/pong
       // Process text messages (op_code == 1)
       if (data->op_code == 1 && data->data_len > 0) {
         // Check if this is a complete message or just a fragment
@@ -550,16 +551,14 @@ void app_main(void) {
   }
 #endif
 
-  // Start the AP web server now that display memory is allocated
-  if (nvs_get_ap_mode()) {
-    ESP_LOGI(TAG, "Starting AP Web Server...");
-    ap_start();
-  }
-
   // Register callback to detect configuration events
   wifi_register_config_callback(config_saved_callback);
 
-  // Wait a bit for the AP to start
+  // Holding the boot button opens the setup hotspot straight away
+  if (button_boot) {
+    wifi_portal_force();
+  }
+  wifi_start_supervisor();
   vTaskDelay(pdMS_TO_TICKS(1000));
 
   uint8_t mac[6];
@@ -601,30 +600,8 @@ void app_main(void) {
     }
   }
 
-  if (nvs_get_ap_mode()) {
-    if (button_boot || !sta_connected) {
-      ESP_LOGW(TAG, "WiFi didn't connect or Boot Button Pressed");
-      // Load up the config webp so that we don't just loop the boot screen over
-      // and over again but show the ap config info webp
-      ESP_LOGI(TAG, "Loading Config WEBP");
-
-      if (gfx_display_asset("config")) {
-        ESP_LOGE(TAG,
-                 "Failed to display config screen - continuing without it");
-        // Don't crash, just continue - the AP is still running
-      }
-    }
-  } else {
-    if (!sta_connected) {
-      ESP_LOGW(TAG,
-               "WiFi didn't connect and AP mode is disabled - check secrets");
-    } else {
-      if (button_boot) {
-        ESP_LOGW(TAG,
-                 "Boot button pressed but AP mode disabled; skipping "
-                 "configuration portal");
-      }
-    }
+  if (!sta_connected) {
+    ESP_LOGW(TAG, "WiFi didn't connect yet");
   }
 
   // Wait for configuration when boot button was pressed
@@ -658,11 +635,6 @@ void app_main(void) {
         esp_restart();  // after 10 minutes reboot because maybe we got stuck
                         // here after power outage or something.
     }
-  }
-
-  // When AP mode is enabled, auto-shutdown the AP after a short delay
-  if (nvs_get_ap_mode()) {
-    ap_start_shutdown_timer();
   }
 
   while (true) {
@@ -856,6 +828,8 @@ void app_main(void) {
         // Since we are rebooting (if successful) or failed, we might want to
         // continue or pause. If OTA failed, we continue normal operation.
       }
+
+      if (!fetch_failed) wifi_note_server_rx();
 
       if (fetch_failed) {
         ESP_LOGE(TAG, "No WiFi or Failed to get webp with code %d",

@@ -524,6 +524,7 @@ static esp_err_t save_handler(httpd_req_t *req) {
            ssid, image_url, swap_colors ? "true" : "false",
            disable_touch ? "true" : "false");
 
+  nvs_remember_network(ssid);
   nvs_set_ssid(ssid);
   nvs_set_password(password);
   nvs_set_image_url(strlen(image_url) < 6 ? NULL : image_url);
@@ -711,6 +712,12 @@ void ap_configure(void) {
 
   ap_config.ap.max_connection = 4;
   ap_config.ap.authmode = WIFI_AUTH_OPEN;
+  const char *ap_password = nvs_get_ap_password();
+  if (strlen(ap_password) >= 8) {
+    strncpy((char *)ap_config.ap.password, ap_password,
+            sizeof(ap_config.ap.password) - 1);
+    ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+  }
   ap_config.ap.beacon_interval = 100;
 
   ESP_LOGI(TAG, "Setting AP SSID: %s on channel %d", DEFAULT_AP_SSID,
