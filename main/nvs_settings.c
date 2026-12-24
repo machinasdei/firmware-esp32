@@ -44,6 +44,10 @@ static bool s_ap_mode = true;
 static bool s_prefer_ipv6 = false;
 static bool s_disable_touch = false;
 static char s_api_key[MAX_API_KEY_LEN + 1] = {0};
+// Older networks, newest first (keys ssid2/password2, ssid3/password3)
+static char s_old_ssid[NVS_WIFI_SLOTS - 1][MAX_SSID_LEN + 1] = {0};
+static char s_old_password[NVS_WIFI_SLOTS - 1][MAX_PASSWORD_LEN + 1] = {0};
+static char s_ap_password[MAX_PASSWORD_LEN + 1] = {0};
 
 // Hardcoded defaults (from secrets.json via CMake)
 #ifndef WIFI_SSID
@@ -171,6 +175,28 @@ esp_err_t nvs_settings_init(void) {
     if (nvs_get_str(nvs_handle, NVS_KEY_API_KEY, s_api_key,
                     &required_size) != ESP_OK) {
       s_api_key[0] = '\0';
+    }
+
+    for (int i = 0; i < NVS_WIFI_SLOTS - 1; i++) {
+      char key[16];
+      snprintf(key, sizeof(key), "ssid%d", i + 2);
+      required_size = sizeof(s_old_ssid[i]);
+      if (nvs_get_str(nvs_handle, key, s_old_ssid[i], &required_size) !=
+          ESP_OK) {
+        s_old_ssid[i][0] = '\0';
+      }
+      snprintf(key, sizeof(key), "password%d", i + 2);
+      required_size = sizeof(s_old_password[i]);
+      if (nvs_get_str(nvs_handle, key, s_old_password[i], &required_size) !=
+          ESP_OK) {
+        s_old_password[i][0] = '\0';
+      }
+    }
+
+    required_size = sizeof(s_ap_password);
+    if (nvs_get_str(nvs_handle, "ap_pass", s_ap_password, &required_size) !=
+        ESP_OK) {
+      s_ap_password[0] = '\0';
     }
 
     nvs_close(nvs_handle);
@@ -417,6 +443,13 @@ esp_err_t nvs_save_settings(void) {
   nvs_set_str(nvs_handle, NVS_KEY_SNTP_SERVER, s_sntp_server);
   nvs_set_str(nvs_handle, NVS_KEY_IMAGE_URL, s_image_url);
   nvs_set_str(nvs_handle, NVS_KEY_API_KEY, s_api_key);
+  for (int i = 0; i < NVS_WIFI_SLOTS - 1; i++) {
+    char key[16];
+    snprintf(key, sizeof(key), "ssid%d", i + 2);
+    nvs_set_str(nvs_handle, key, s_old_ssid[i]);
+    snprintf(key, sizeof(key), "password%d", i + 2);
+    nvs_set_str(nvs_handle, key, s_old_password[i]);
+  }
 
   nvs_set_u8(nvs_handle, NVS_KEY_SWAP_COLORS, s_swap_colors ? 1 : 0);
   nvs_set_u8(nvs_handle, NVS_KEY_WIFI_POWER_SAVE, (uint8_t)s_wifi_power_save);
@@ -429,4 +462,36 @@ esp_err_t nvs_save_settings(void) {
   err = nvs_commit(nvs_handle);
   nvs_close(nvs_handle);
   return err;
+}
+
+const char *nvs_get_ap_password(void) { return s_ap_password; }
+
+bool nvs_get_network(int slot, char *ssid, size_t ssid_len, char *password,
+                     size_t password_len) {
+  if (slot < 0 || slot >= NVS_WIFI_SLOTS) return false;
+  const char *s = slot == 0 ? s_wifi_ssid : s_old_ssid[slot - 1];
+  const char *p = slot == 0 ? s_wifi_password : s_old_password[slot - 1];
+  if (strlen(s) == 0) return false;
+  // Lengths are those of wifi_config_t, which need not be NUL terminated
+  strncpy(ssid, s, ssid_len);
+  strncpy(password, p, password_len);
+  return true;
+}
+
+void nvs_remember_network(const char *new_ssid) {
+  if (strlen(s_wifi_ssid) == 0 || strcmp(s_wifi_ssid, new_ssid) == 0) return;
+  // Find where to stop shifting: an existing copy of new_ssid, else the oldest
+  int last = NVS_WIFI_SLOTS - 2;
+  for (int i = 0; i < NVS_WIFI_SLOTS - 1; i++) {
+    if (strcmp(s_old_ssid[i], new_ssid) == 0) {
+      last = i;
+      break;
+    }
+  }
+  for (int i = last; i > 0; i--) {
+    memcpy(s_old_ssid[i], s_old_ssid[i - 1], sizeof(s_old_ssid[i]));
+    memcpy(s_old_password[i], s_old_password[i - 1], sizeof(s_old_password[i]));
+  }
+  memcpy(s_old_ssid[0], s_wifi_ssid, sizeof(s_old_ssid[0]));
+  memcpy(s_old_password[0], s_wifi_password, sizeof(s_old_password[0]));
 }

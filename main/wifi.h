@@ -66,6 +66,13 @@ bool wifi_wait_for_ipv6(uint32_t timeout_ms);
 bool wifi_is_connected(void);
 
 // Add new function to register config callback
+// Watches the link: rotates saved networks, opens the setup hotspot when none
+// work, and reboots if the server goes quiet.
+void wifi_start_supervisor(void);
+void wifi_portal_open(void);
+void wifi_portal_force(void);
+void wifi_note_server_rx(void);
+
 void wifi_register_config_callback(void (*callback)(void));
 
 /**

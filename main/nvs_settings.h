@@ -61,3 +61,11 @@ esp_err_t nvs_save_settings(void);
 #ifdef __cplusplus
 }
 #endif
+
+#define NVS_WIFI_SLOTS 3
+// Copies the network in the given slot (0 = newest). False if the slot is empty.
+bool nvs_get_network(int slot, char *ssid, size_t ssid_len, char *password,
+                     size_t password_len);
+// Call before replacing the current network so it is kept as a fallback.
+void nvs_remember_network(const char *new_ssid);
+const char *nvs_get_ap_password(void);
